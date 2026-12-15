@@ -87,6 +87,23 @@ BAND_NORMALIZATION = {
  'TOA_AVIRIS_640nm': {'offset': 0, 'factor': 60, 'clip': (0, 2)},
  'TOA_AVIRIS_460nm': {'offset': 0, 'factor': 60, 'clip': (0, 2)},
  'mag1c': {'offset': 0, 'factor': 1750, 'clip': (0, 2)},
+
+ # SWIR do AVIRIS-NG (radiância TOA). Fator ~ percentil 99 do treino, para ficar na faixa ~[0, 1] como o RGB.
+ 'TOA_AVIRIS_2004nm': {'offset': 0, 'factor': 0.5, 'clip': (0, 2)},
+ 'TOA_AVIRIS_2109nm': {'offset': 0, 'factor': 5,   'clip': (0, 2)},
+ 'TOA_AVIRIS_2310nm': {'offset': 0, 'factor': 3,   'clip': (0, 2)},
+ 'TOA_AVIRIS_2350nm': {'offset': 0, 'factor': 2,   'clip': (0, 2)},
+ 'TOA_AVIRIS_2360nm': {'offset': 0, 'factor': 2.5, 'clip': (0, 2)},
+
+ # SWIR simuladas do WorldView-3 (reflectância TOA, ~0-0.6). Fator ~ percentil 99 do treino.
+ 'TOA_WV3_SWIR1': {'offset': 0, 'factor': 0.55, 'clip': (0, 2)},
+ 'TOA_WV3_SWIR2': {'offset': 0, 'factor': 0.55, 'clip': (0, 2)},
+ 'TOA_WV3_SWIR3': {'offset': 0, 'factor': 0.55, 'clip': (0, 2)},
+ 'TOA_WV3_SWIR4': {'offset': 0, 'factor': 0.5,  'clip': (0, 2)},
+ 'TOA_WV3_SWIR5': {'offset': 0, 'factor': 0.45, 'clip': (0, 2)},
+ 'TOA_WV3_SWIR6': {'offset': 0, 'factor': 0.45, 'clip': (0, 2)},
+ 'TOA_WV3_SWIR7': {'offset': 0, 'factor': 0.45, 'clip': (0, 2)},
+ 'TOA_WV3_SWIR8': {'offset': 0, 'factor': 0.35, 'clip': (0, 2)},
 }
 
 class DataNormalizer(torch.nn.Module):

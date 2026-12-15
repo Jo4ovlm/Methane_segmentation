@@ -40,12 +40,19 @@ def treinar_modelo(modelo_escolhido, nome_modelo_salvar, starting_point, produto
     
     df_train = carregar_dataframe_starcop(CAMINHO_CSV, DIRETORIO_DADOS)
     
+    # Divisão 85/15 por linha de voo (coluna "name", ex: ang20190922t192642): todos os chips de uma
+    # mesma linha de voo ficam no mesmo conjunto, evitando data leakage entre treino e validação.
     gss = GroupShuffleSplit(n_splits=1, test_size=0.15, random_state=42)
-    train_idx, val_idx = next(gss.split(df_train, groups=df_train['folder']))
-    
+    train_idx, val_idx = next(gss.split(df_train, groups=df_train['name']))
+
     df_treino_split = df_train.iloc[train_idx].reset_index(drop=True)
     df_val_split = df_train.iloc[val_idx].reset_index(drop=True)
-    
+
+    linhas_treino = set(df_treino_split['name'])
+    linhas_val = set(df_val_split['name'])
+    assert linhas_treino.isdisjoint(linhas_val), "Linha de voo presente em treino e validação!"
+
+    print(f"Linhas de voo Treino: {len(linhas_treino)} | Linhas de voo Validação: {len(linhas_val)}")
     print(f"Amostras Treino: {len(df_treino_split)} | Amostras Validação: {len(df_val_split)}")
 
     dataset_treino = STARCOPDataset(df_treino_split, produtos_entrada, ["labelbinary"], weight_loss="weight_mag1c", modo_treino=True)
