@@ -29,11 +29,33 @@ def calcular_f1_score(previsao_logits, gabarito, threshold=0.0):
     soma_areas = previsao_limpa.sum(dim=(2, 3)) + gabarito.sum(dim=(2, 3))
     f1 = (2 * intersecao + 1e-6) / (soma_areas + 1e-6)
     
-    return f1.sum().item(), f1.numel() 
+    return f1.sum().item(), f1.numel()
 
-def treinar_modelo(modelo_escolhido, nome_modelo_salvar, starting_point, produtos_entrada, selected_loss):
+def limpar_saida():
+    """Limpa a saída da célula do Jupyter (ou o terminal, se rodar fora do notebook)."""
+    try:
+        from IPython.display import clear_output
+        clear_output(wait=True)
+    except ImportError:
+        os.system("cls" if os.name == "nt" else "clear")
+
+def mostrar_painel(cabecalho, linhas_status):
+    """Limpa a saída e reimprime o cabeçalho do treino atual + as linhas de status."""
+    limpar_saida()
+    separador = "=" * 60
+    print(separador)
+    if cabecalho:
+        print(cabecalho)
+        print(separador)
+    for linha in linhas_status:
+        print(linha)
+    print(separador, flush=True)
+
+def treinar_modelo(modelo_escolhido, nome_modelo_salvar, starting_point, produtos_entrada, selected_loss, cabecalho=""):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"\n--- Iniciando Treinamento: {nome_modelo_salvar} ---")
+    if not cabecalho:
+        cabecalho = f"Treinando atualmente: {nome_modelo_salvar}"
+    mostrar_painel(cabecalho, ["Preparando dados..."])
 
     CAMINHO_CSV = "Datasets/STARCOP_train/train.csv"
     DIRETORIO_DADOS = "Datasets/STARCOP_train"
@@ -52,8 +74,8 @@ def treinar_modelo(modelo_escolhido, nome_modelo_salvar, starting_point, produto
     linhas_val = set(df_val_split['name'])
     assert linhas_treino.isdisjoint(linhas_val), "Linha de voo presente em treino e validação!"
 
-    print(f"Linhas de voo Treino: {len(linhas_treino)} | Linhas de voo Validação: {len(linhas_val)}")
-    print(f"Amostras Treino: {len(df_treino_split)} | Amostras Validação: {len(df_val_split)}")
+    info_split = (f"Treino: {len(df_treino_split)} amostras ({len(linhas_treino)} linhas de voo) | "
+                  f"Validação: {len(df_val_split)} amostras ({len(linhas_val)} linhas de voo)")
 
     dataset_treino = STARCOPDataset(df_treino_split, produtos_entrada, ["labelbinary"], weight_loss="weight_mag1c", modo_treino=True)
     dataset_val = STARCOPDataset(df_val_split, produtos_entrada, ["labelbinary"], weight_loss="weight_mag1c", modo_treino=False)
@@ -74,7 +96,7 @@ def treinar_modelo(modelo_escolhido, nome_modelo_salvar, starting_point, produto
     os.makedirs("Modelos_treinados", exist_ok=True)
     
     if os.path.exists(caminho_salvamento):
-        print("Carregando pesos...")
+        info_split += "\nPesos existentes carregados de: " + caminho_salvamento
         modelo.load_state_dict(torch.load(caminho_salvamento, map_location=device, weights_only=True))
     
     optimizer = optim.Adam(modelo.parameters(), lr=1e-4)
@@ -98,12 +120,26 @@ def treinar_modelo(modelo_escolhido, nome_modelo_salvar, starting_point, produto
     paciencia_maxima = 10 
     melhor_f1 = starting_point
     paciencia_atual = 0
+    ultimo_f1 = None
+    epoca_melhor = None
+
+    def linhas_status(titulo_epoca):
+        txt_melhor = f"{melhor_f1:.4f}" + (f" (época {epoca_melhor})" if epoca_melhor else "")
+        txt_ultimo = f"{ultimo_f1:.4f}" if ultimo_f1 is not None else "-"
+        return [info_split,
+                "",
+                titulo_epoca,
+                f"Melhor F1-score     : {txt_melhor}",
+                f"Último F1-score     : {txt_ultimo}",
+                f"Épocas sem melhora  : {paciencia_atual}/{paciencia_maxima}"]
 
     for epoca in range(epocas):
+        mostrar_painel(cabecalho, linhas_status(f"Época atual         : {epoca+1}/{epocas}"))
+
         modelo.train()
         loss_acumulada = 0.0
         
-        loop_treino = tqdm(dataloader_treino, desc=f"Época {epoca+1}/{epocas} [Treino]")
+        loop_treino = tqdm(dataloader_treino, desc=f"Época {epoca+1} [Treino]", leave=False)
         for batch in loop_treino:
             b, p, c, h_dim, w_dim = batch["input"].shape
             
@@ -142,7 +178,7 @@ def treinar_modelo(modelo_escolhido, nome_modelo_salvar, starting_point, produto
         num_amostras = 0
         
         with torch.no_grad():
-            loop_val = tqdm(dataloader_val, desc=f"Época {epoca+1}/{epocas} [Validação]")
+            loop_val = tqdm(dataloader_val, desc=f"Época {epoca+1} [Validação]", leave=False)
             for batch in loop_val:
                 inputs = batch["input"].to(device, non_blocking=True)
                 targets = batch["output"].to(device, non_blocking=True)
@@ -157,15 +193,17 @@ def treinar_modelo(modelo_escolhido, nome_modelo_salvar, starting_point, produto
                 num_amostras += qtd_amostras
                 
         media_f1 = f1_total / num_amostras
-        print(f"Resumo da Época {epoca+1} -> Loss Média: {media_loss:.4f} | F1-Score (Amostra): {media_f1:.4f}")
+        ultimo_f1 = media_f1
         
         if media_f1 > melhor_f1:
             melhor_f1 = media_f1
+            epoca_melhor = epoca + 1
             paciencia_atual = 0
             torch.save(modelo.state_dict(), caminho_salvamento)
-            print(f" -> Novo recorde F1: {melhor_f1:.4f}. Modelo salvo!")
         else:
             paciencia_atual += 1
             if paciencia_atual >= paciencia_maxima:
-                print(f"=== Early Stopping! Melhor F1-Score: {melhor_f1:.4f} ===")
                 break
+
+    motivo = "early stopping" if paciencia_atual >= paciencia_maxima else "limite de épocas atingido"
+    mostrar_painel(cabecalho, linhas_status(f"Treino finalizado   : {epoca+1} épocas ({motivo})"))
