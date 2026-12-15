@@ -3,5 +3,5 @@
 Datasets/*
 !Datasets/.gitkeep
 **/__pycache__/
-# Excede o limite de 100 MB do GitHub
-Modelos_treinados_antigo/UNet_baseline_mag1c_rgb.pth
+# Pesos dos modelos baseline (~118 MB) excedem o limite de 100 MB do GitHub
+**/UNet_baseline*.pth
