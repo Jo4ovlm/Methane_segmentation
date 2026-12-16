@@ -1,5 +1,7 @@
 import os
+import csv
 import time
+from datetime import datetime
 import torch
 import torch.nn as nn
 import torch.optim as optim
@@ -52,8 +54,35 @@ def mostrar_painel(cabecalho, linhas_status):
         print(linha)
     print(separador, flush=True)
 
-def treinar_modelo(modelo_escolhido, nome_modelo_salvar, starting_point, produtos_entrada, selected_loss, cabecalho=""):
+CAMINHO_HISTORICO_TREINO = "Resultados_treinamento/historico_treinamento.csv"
+COLUNAS_HISTORICO_TREINO = ["Treino #", "Nome do Modelo", "Modelo", "Bandas", "Canais", "Loss", "Época",
+                            "Loss Treino", "Loss Validação", "F1 Validação", "Melhor F1", "Época Melhor F1",
+                            "Novo Melhor", "Épocas sem Melhora", "Tempo Época (s)", "GPU", "Data/Hora", "Checkpoint"]
+
+def proximo_numero_treino(nome_modelo):
+    """Número da execução deste modelo (1 na primeira vez; incrementa se o modelo for treinado de novo)."""
+    if not os.path.exists(CAMINHO_HISTORICO_TREINO):
+        return 1
+    with open(CAMINHO_HISTORICO_TREINO, newline="", encoding="utf-8") as f:
+        numeros = [int(linha["Treino #"]) for linha in csv.DictReader(f) if linha["Nome do Modelo"] == nome_modelo]
+    return max(numeros) + 1 if numeros else 1
+
+def salvar_epoca_csv(registro):
+    """Acrescenta uma linha (uma época) ao histórico de treinamento, criando o arquivo se necessário."""
+    os.makedirs(os.path.dirname(CAMINHO_HISTORICO_TREINO), exist_ok=True)
+    novo_arquivo = not os.path.exists(CAMINHO_HISTORICO_TREINO)
+    with open(CAMINHO_HISTORICO_TREINO, "a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=COLUNAS_HISTORICO_TREINO)
+        if novo_arquivo:
+            writer.writeheader()
+        writer.writerow(registro)
+
+def treinar_modelo(modelo_escolhido, nome_modelo_salvar, starting_point, produtos_entrada, selected_loss,
+                   cabecalho="", nome_base=None, nome_bandas=None):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    nome_base = nome_base or modelo_escolhido.__name__
+    nome_bandas = nome_bandas or f"{len(produtos_entrada)} canais"
+    nome_gpu = torch.cuda.get_device_name(device) if device.type == "cuda" else "CPU"
     if not cabecalho:
         cabecalho = f"Treinando atualmente: {nome_modelo_salvar}"
     mostrar_painel(cabecalho, ["Preparando dados..."])
@@ -99,7 +128,13 @@ def treinar_modelo(modelo_escolhido, nome_modelo_salvar, starting_point, produto
     if os.path.exists(caminho_salvamento):
         info_split += "\nPesos existentes carregados de: " + caminho_salvamento
         modelo.load_state_dict(torch.load(caminho_salvamento, map_location=device, weights_only=True))
-    
+
+    # Checkpoints de todas as épocas: Checkpoints/<nome do modelo>/treino<N>_epoca_<EEE>.pth
+    # O número do treino evita sobrescrever checkpoints caso o mesmo modelo seja treinado novamente.
+    numero_treino = proximo_numero_treino(nome_modelo_salvar)
+    pasta_checkpoints = os.path.join("Checkpoints", nome_modelo_salvar)
+    os.makedirs(pasta_checkpoints, exist_ok=True)
+
     optimizer = optim.Adam(modelo.parameters(), lr=1e-4)
 
     if selected_loss == "FD":
@@ -154,6 +189,7 @@ def treinar_modelo(modelo_escolhido, nome_modelo_salvar, starting_point, produto
     for epoca in range(epocas):
         modelo.train()
         loss_acumulada = 0.0
+        inicio_epoca = time.time()
 
         total_treino = len(dataloader_treino)
         inicio = time.time()
@@ -196,6 +232,7 @@ def treinar_modelo(modelo_escolhido, nome_modelo_salvar, starting_point, produto
         modelo.eval()
         f1_total = 0.0
         num_amostras = 0
+        loss_val_acumulada = 0.0
 
         with torch.no_grad():
             total_val = len(dataloader_val)
@@ -204,29 +241,62 @@ def treinar_modelo(modelo_escolhido, nome_modelo_salvar, starting_point, produto
             for i_batch, batch in enumerate(dataloader_val, 1):
                 inputs = batch["input"].to(device, non_blocking=True)
                 targets = batch["output"].to(device, non_blocking=True)
-                
+                pesos_loss = batch["weight_loss"].to(device, non_blocking=True)
+
                 inputs = normalizador(inputs)
-                
+
                 with torch.amp.autocast('cuda'):
                     previsoes = modelo(inputs)
-                    
+                    if selected_loss == "FD":
+                        loss_val = criterion(previsoes, targets, weight_map=pesos_loss)
+                    else:
+                        loss_val = (criterion(previsoes, targets) * pesos_loss).mean()
+                loss_val_acumulada += loss_val.item()
+
                 soma_f1_batch, qtd_amostras = calcular_f1_score(previsoes, targets)
                 f1_total += soma_f1_batch
                 num_amostras += qtd_amostras
                 desenhar_progresso("Validação", i_batch, total_val, inicio)
 
         media_f1 = f1_total / num_amostras
+        media_loss_val = loss_val_acumulada / len(dataloader_val)
         ultimo_f1 = media_f1
-        
-        if media_f1 > melhor_f1:
+
+        caminho_checkpoint = os.path.join(pasta_checkpoints, f"treino{numero_treino}_epoca_{epoca+1:03d}.pth")
+        torch.save(modelo.state_dict(), caminho_checkpoint)
+
+        novo_melhor = media_f1 > melhor_f1
+        if novo_melhor:
             melhor_f1 = media_f1
             epoca_melhor = epoca + 1
             paciencia_atual = 0
             torch.save(modelo.state_dict(), caminho_salvamento)
         else:
             paciencia_atual += 1
-            if paciencia_atual >= paciencia_maxima:
-                break
+
+        salvar_epoca_csv({
+            "Treino #": numero_treino,
+            "Nome do Modelo": nome_modelo_salvar,
+            "Modelo": nome_base,
+            "Bandas": nome_bandas,
+            "Canais": len(produtos_entrada),
+            "Loss": selected_loss,
+            "Época": epoca + 1,
+            "Loss Treino": round(media_loss, 6),
+            "Loss Validação": round(media_loss_val, 6),
+            "F1 Validação": round(media_f1, 6),
+            "Melhor F1": round(melhor_f1, 6),
+            "Época Melhor F1": epoca_melhor if epoca_melhor else "",
+            "Novo Melhor": "Sim" if novo_melhor else "Não",
+            "Épocas sem Melhora": paciencia_atual,
+            "Tempo Época (s)": round(time.time() - inicio_epoca, 1),
+            "GPU": nome_gpu,
+            "Data/Hora": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "Checkpoint": caminho_checkpoint.replace(os.sep, "/"),
+        })
+
+        if paciencia_atual >= paciencia_maxima:
+            break
 
     motivo = "early stopping" if paciencia_atual >= paciencia_maxima else "limite de épocas atingido"
     mostrar_painel(cabecalho, linhas_status(f"Treino finalizado   : {epoca+1} épocas ({motivo})"))

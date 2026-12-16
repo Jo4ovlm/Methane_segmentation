@@ -5,3 +5,6 @@ Datasets/*
 **/__pycache__/
 # Pesos dos modelos baseline (~118 MB) excedem o limite de 100 MB do GitHub
 **/UNet_baseline*.pth
+# Checkpoints de todas as épocas (dezenas de GB)
+Checkpoints/*
+!Checkpoints/.gitkeep
