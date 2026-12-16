@@ -1,4 +1,5 @@
 import os
+import time
 import torch
 import torch.nn as nn
 import torch.optim as optim
@@ -121,26 +122,43 @@ def treinar_modelo(modelo_escolhido, nome_modelo_salvar, starting_point, produto
     melhor_f1 = starting_point
     paciencia_atual = 0
     ultimo_f1 = None
+    ultima_loss = None
     epoca_melhor = None
 
     def linhas_status(titulo_epoca):
         txt_melhor = f"{melhor_f1:.4f}" + (f" (época {epoca_melhor})" if epoca_melhor else "")
         txt_ultimo = f"{ultimo_f1:.4f}" if ultimo_f1 is not None else "-"
+        txt_loss = f"{ultima_loss:.4f}" if ultima_loss is not None else "-"
         return [info_split,
                 "",
                 titulo_epoca,
                 f"Melhor F1-score     : {txt_melhor}",
                 f"Último F1-score     : {txt_ultimo}",
+                f"Loss média (última) : {txt_loss}",
                 f"Épocas sem melhora  : {paciencia_atual}/{paciencia_maxima}"]
 
-    for epoca in range(epocas):
-        mostrar_painel(cabecalho, linhas_status(f"Época atual         : {epoca+1}/{epocas}"))
+    # Painel + barra de progresso são redesenhados juntos (no máximo 1x por segundo).
+    # Não usamos o tqdm para escrever na saída: no Jupyter do VS Code os códigos de controle
+    # do tqdm (stderr) sobrescreviam o painel impresso no stdout.
+    ultimo_desenho = [0.0]
 
+    def desenhar_progresso(etapa, n, total, inicio, postfix="", forcar=False):
+        agora = time.time()
+        if not forcar and n < total and agora - ultimo_desenho[0] < 1.0:
+            return
+        ultimo_desenho[0] = agora
+        barra = tqdm.format_meter(n, total, agora - inicio, ncols=100,
+                                  prefix=f"Época {epoca+1} [{etapa}]", postfix=postfix or None)
+        mostrar_painel(cabecalho, linhas_status(f"Época atual         : {epoca+1}/{epocas}") + ["", barra])
+
+    for epoca in range(epocas):
         modelo.train()
         loss_acumulada = 0.0
-        
-        loop_treino = tqdm(dataloader_treino, desc=f"Época {epoca+1} [Treino]", leave=False)
-        for batch in loop_treino:
+
+        total_treino = len(dataloader_treino)
+        inicio = time.time()
+        desenhar_progresso("Treino", 0, total_treino, inicio, forcar=True)
+        for i_batch, batch in enumerate(dataloader_treino, 1):
             b, p, c, h_dim, w_dim = batch["input"].shape
             
             inputs = batch["input"].view(b * p, c, h_dim, w_dim).to(device, non_blocking=True)
@@ -169,17 +187,21 @@ def treinar_modelo(modelo_escolhido, nome_modelo_salvar, starting_point, produto
             scaler.update()
 
             loss_acumulada += loss.item()
-            loop_treino.set_postfix(Loss=f"{loss.item():.4f}")
+            desenhar_progresso("Treino", i_batch, total_treino, inicio,
+                               postfix=f"Loss={loss.item():.4f}")
 
         media_loss = loss_acumulada / len(dataloader_treino)
-        
+        ultima_loss = media_loss
+
         modelo.eval()
         f1_total = 0.0
         num_amostras = 0
-        
+
         with torch.no_grad():
-            loop_val = tqdm(dataloader_val, desc=f"Época {epoca+1} [Validação]", leave=False)
-            for batch in loop_val:
+            total_val = len(dataloader_val)
+            inicio = time.time()
+            desenhar_progresso("Validação", 0, total_val, inicio, forcar=True)
+            for i_batch, batch in enumerate(dataloader_val, 1):
                 inputs = batch["input"].to(device, non_blocking=True)
                 targets = batch["output"].to(device, non_blocking=True)
                 
@@ -191,7 +213,8 @@ def treinar_modelo(modelo_escolhido, nome_modelo_salvar, starting_point, produto
                 soma_f1_batch, qtd_amostras = calcular_f1_score(previsoes, targets)
                 f1_total += soma_f1_batch
                 num_amostras += qtd_amostras
-                
+                desenhar_progresso("Validação", i_batch, total_val, inicio)
+
         media_f1 = f1_total / num_amostras
         ultimo_f1 = media_f1
         
