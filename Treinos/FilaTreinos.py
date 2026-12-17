@@ -12,6 +12,7 @@ import os
 import sys
 
 from Treinos.Treinamento import treinar_modelo
+from Utils.CacheDataset import garantir_cache
 from Modelos.HyperSTARCOP import HyperSTARCOP
 from Modelos.UNet_MobileNet_v3 import UNetMobileNetV3
 from Modelos.UNet_MobileNetV3_AttentionGates import UNetMobileNetV3AttentionGates
@@ -29,10 +30,8 @@ MODELS = [
 
 LOSSES = ["BCE", "FD"]
 
-# Blocos de bandas (nomes dos arquivos .tif em Datasets/STARCOP_*/<id>/)
-MAG1C = ["mag1c"]
-RGB_AVIRIS = ["TOA_AVIRIS_460nm", "TOA_AVIRIS_550nm", "TOA_AVIRIS_640nm"]
-SWIR_AVIRIS = ["TOA_AVIRIS_2004nm", "TOA_AVIRIS_2109nm", "TOA_AVIRIS_2310nm", "TOA_AVIRIS_2350nm", "TOA_AVIRIS_2360nm"]
+# Blocos de bandas: definidos em Utils/Bandas.py (módulo leve), reexportados aqui.
+from Utils.Bandas import MAG1C, RGB_AVIRIS, SWIR_AVIRIS  # noqa: E402,F401
 
 RAIZ_PROJETO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -62,6 +61,8 @@ def executar_cli(produtos, sufixo, descricao):
                         help="Pula treinos cujo Modelos_treinados/<nome>.pth já existe "
                              "(atenção: um treino interrompido também já terá o .pth do melhor F1).")
     parser.add_argument("--listar", action="store_true", help="Só lista a fila de treinos e sai.")
+    parser.add_argument("--sem-cache", action="store_true",
+                        help="Lê direto dos GeoTIFFs, sem gerar nem usar o cache em disco (Utils/CacheDataset.py).")
     args = parser.parse_args()
 
     # Os caminhos do pipeline (Datasets/, Modelos_treinados/, ...) são relativos à raiz do projeto.
@@ -80,9 +81,13 @@ def executar_cli(produtos, sufixo, descricao):
     if not os.path.exists("Datasets/STARCOP_train/train.csv"):
         sys.exit("Datasets/STARCOP_train/train.csv não encontrado: extraia o dataset antes de treinar.")
 
+    if fila and not args.sem_cache:
+        # Gera só as bandas que ainda faltam no cache (na primeira vez leva alguns minutos).
+        garantir_cache(produtos)
+
     for i, t in enumerate(fila, 1):
         cabecalho = (f"[{nome_bandas}] Treino {i}/{len(fila)} | {t['posicao']}\n"
                      f"Treinando atualmente: {t['nome_modelo']}")
         treinar_modelo(t["classe"], t["nome_modelo"], t["starting_point"], selected_loss=t["loss"],
                        produtos_entrada=produtos, cabecalho=cabecalho,
-                       nome_base=t["nome_base"], nome_bandas=nome_bandas)
+                       nome_base=t["nome_base"], nome_bandas=nome_bandas, usar_cache=not args.sem_cache)
