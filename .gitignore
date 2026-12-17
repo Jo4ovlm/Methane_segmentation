@@ -8,3 +8,5 @@ Datasets/*
 # Checkpoints de todas as épocas (dezenas de GB)
 Checkpoints/*
 !Checkpoints/.gitkeep
+# Ambiente virtual local
+.venv/

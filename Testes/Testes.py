@@ -12,6 +12,7 @@ from kornia.morphology import erosion, dilation
 from sklearn.metrics import average_precision_score
 
 from Utils.DataLoader import carregar_dataframe_starcop, STARCOPDataset, DataNormalizer
+from Utils.CacheDataset import STARCOPCacheDataset, cache_valido, pasta_cache_padrao
 
 def binary_opening(x: torch.Tensor, kernel: torch.Tensor) -> torch.Tensor:
     eroded = torch.clamp(erosion(x.float(), kernel), 0, 1) > 0
@@ -60,7 +61,7 @@ def salvar_log_csv(nome_modelo, f1_global, f1_strong, f1_weak, iou, auprc, fpr_n
     df.to_csv(nome_arquivo, index=False)
     print(f"Log do teste salvo em: '{nome_arquivo}'")
 
-def avaliar_e_visualizar(modelo_escolhido, nome_modelo_salvo, produtos_entrada, device):
+def avaliar_e_visualizar(modelo_escolhido, nome_modelo_salvo, produtos_entrada, device, usar_cache=True):
     if device == 'cuda':
         device_obj = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     else: device_obj = torch.device("cpu")
@@ -71,7 +72,14 @@ def avaliar_e_visualizar(modelo_escolhido, nome_modelo_salvo, produtos_entrada, 
     DIRETORIO_DADOS_TESTE = "Datasets/STARCOP_test"
 
     df_test = carregar_dataframe_starcop(CAMINHO_CSV_TESTE, DIRETORIO_DADOS_TESTE)
-    dataset_teste = STARCOPDataset(df_test, produtos_entrada, ["labelbinary"], modo_treino=False)
+    # Cache em disco (Utils/CacheDataset.py) quando existir; mesmos tensores da leitura direta dos GeoTIFFs.
+    # A latência medida abaixo é só a do modelo, então o cache não altera nenhuma métrica.
+    pasta_cache = pasta_cache_padrao(DIRETORIO_DADOS_TESTE)
+    if usar_cache and cache_valido(pasta_cache, df_test, list(produtos_entrada) + ["labelbinary"]):
+        dataset_teste = STARCOPCacheDataset(df_test, produtos_entrada, ["labelbinary"], modo_treino=False,
+                                            pasta_cache=pasta_cache)
+    else:
+        dataset_teste = STARCOPDataset(df_test, produtos_entrada, ["labelbinary"], modo_treino=False)
     dataloader = DataLoader(dataset_teste, batch_size=1, shuffle=False)
     normalizador = DataNormalizer(produtos_entrada).to(device_obj)
 

@@ -12,7 +12,8 @@ import kornia.augmentation as K
 from Utils.FocalDiceLoss import FocalDiceLoss
 from sklearn.model_selection import GroupShuffleSplit
 
-from Utils.DataLoader import carregar_dataframe_starcop, STARCOPDataset, DataNormalizer
+from Utils.DataLoader import carregar_dataframe_starcop, STARCOPDataset, DataNormalizer, recortar_patches_lote
+from Utils.CacheDataset import STARCOPCacheDataset, cache_valido, pasta_cache_padrao
 
 def binary_opening(x: torch.Tensor, kernel: torch.Tensor) -> torch.Tensor:
     eroded = torch.clamp(erosion(x.float(), kernel), 0, 1) > 0
@@ -78,7 +79,7 @@ def salvar_epoca_csv(registro):
         writer.writerow(registro)
 
 def treinar_modelo(modelo_escolhido, nome_modelo_salvar, starting_point, produtos_entrada, selected_loss,
-                   cabecalho="", nome_base=None, nome_bandas=None):
+                   cabecalho="", nome_base=None, nome_bandas=None, usar_cache=True):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     nome_base = nome_base or modelo_escolhido.__name__
     nome_bandas = nome_bandas or f"{len(produtos_entrada)} canais"
@@ -107,17 +108,38 @@ def treinar_modelo(modelo_escolhido, nome_modelo_salvar, starting_point, produto
     info_split = (f"Treino: {len(df_treino_split)} amostras ({len(linhas_treino)} linhas de voo) | "
                   f"Validação: {len(df_val_split)} amostras ({len(linhas_val)} linhas de voo)")
 
-    dataset_treino = STARCOPDataset(df_treino_split, produtos_entrada, ["labelbinary"], weight_loss="weight_mag1c", modo_treino=True)
-    dataset_val = STARCOPDataset(df_val_split, produtos_entrada, ["labelbinary"], weight_loss="weight_mag1c", modo_treino=False)
+    # Cache em disco (Utils/CacheDataset.py): se existir para estas bandas, as janelas são lidas por
+    # memory mapping em vez de reabrir e decodificar os GeoTIFFs a cada época. Os tensores entregues
+    # são idênticos aos do STARCOPDataset; sem cache válido, cai na leitura direta dos GeoTIFFs.
+    pasta_cache = pasta_cache_padrao(DIRETORIO_DADOS)
+    produtos_cache = list(produtos_entrada) + ["labelbinary", "weight_mag1c"]
+    if usar_cache and cache_valido(pasta_cache, df_train, produtos_cache):
+        ClasseDataset = lambda df, modo: STARCOPCacheDataset(df, produtos_entrada, ["labelbinary"], weight_loss="weight_mag1c",
+                                                             modo_treino=modo, pasta_cache=pasta_cache)
+        info_split += f"\nLeitura dos dados: cache em disco ({pasta_cache.replace(os.sep, '/')})"
+    else:
+        ClasseDataset = lambda df, modo: STARCOPDataset(df, produtos_entrada, ["labelbinary"], weight_loss="weight_mag1c",
+                                                        modo_treino=modo)
+        motivo_sem_cache = "desativado" if not usar_cache else "cache ausente/incompleto, rode preparar_cache.py"
+        info_split += f"\nLeitura dos dados: GeoTIFF ({motivo_sem_cache})"
+
+    # Treino também recebe a janela inteira: os 49 patches de 128x128 são recortados na GPU (ver loop).
+    dataset_treino = ClasseDataset(df_treino_split, False)
+    dataset_val = ClasseDataset(df_val_split, False)
     
     normalizador = DataNormalizer(produtos_entrada).to(device)
     
+    # persistent_workers: os workers continuam vivos entre as épocas. No Windows (spawn) cada pool de
+    # 4 workers leva de 30 s a 1 min para subir; sem isso, esse custo se repetia em toda época, nos dois
+    # loaders. prefetch_factor: lotes preparados à frente da GPU.
     dataloader_treino = DataLoader(
-        dataset_treino, batch_size=4, shuffle=True, num_workers=4, pin_memory=True
+        dataset_treino, batch_size=4, shuffle=True, num_workers=4, pin_memory=True,
+        persistent_workers=True, prefetch_factor=4
     )
     
     dataloader_val = DataLoader(
-        dataset_val, batch_size=4, shuffle=False, num_workers=4, pin_memory=True
+        dataset_val, batch_size=4, shuffle=False, num_workers=4, pin_memory=True,
+        persistent_workers=True, prefetch_factor=2
     )
 
     modelo = modelo_escolhido(in_channels=len(produtos_entrada), out_channels=1).to(device)
@@ -195,13 +217,13 @@ def treinar_modelo(modelo_escolhido, nome_modelo_salvar, starting_point, produto
         inicio = time.time()
         desenhar_progresso("Treino", 0, total_treino, inicio, forcar=True)
         for i_batch, batch in enumerate(dataloader_treino, 1):
-            b, p, c, h_dim, w_dim = batch["input"].shape
-            
-            inputs = batch["input"].view(b * p, c, h_dim, w_dim).to(device, non_blocking=True)
-            targets = batch["output"].view(b * p, 1, h_dim, w_dim).to(device, non_blocking=True)
-            pesos_loss = batch["weight_loss"].view(b * p, 1, h_dim, w_dim).to(device, non_blocking=True)
+            # Janelas 512x512 -> 49 patches 128x128 (passo 64) por janela, recortados já na GPU.
+            # Mesma grade e ordem de extrair_patches_treino (Růžička et al., 2023).
+            inputs = recortar_patches_lote(batch["input"].to(device, non_blocking=True))
+            targets = recortar_patches_lote(batch["output"].to(device, non_blocking=True))
+            pesos_loss = recortar_patches_lote(batch["weight_loss"].to(device, non_blocking=True))
 
-            indices_shuffled = torch.randperm(b * p, device=device)
+            indices_shuffled = torch.randperm(inputs.shape[0], device=device)
             inputs = inputs[indices_shuffled]
             targets = targets[indices_shuffled]
             pesos_loss = pesos_loss[indices_shuffled]

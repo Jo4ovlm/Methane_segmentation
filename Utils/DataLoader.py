@@ -69,17 +69,36 @@ class STARCOPDataset(Dataset):
                 tensor_concat = tensors[0].float()
 
             if self.modo_treino:
-                _, h, w = tensor_concat.shape
-                patches = []
-                for y in range(0, h - 128 + 1, 64):
-                    for x in range(0, w - 128 + 1, 64):
-                        patches.append(tensor_concat[:, y:y+128, x:x+128])
-                
-                out_dict[io_name] = torch.stack(patches)
+                out_dict[io_name] = extrair_patches_treino(tensor_concat)
             else:
                 out_dict[io_name] = tensor_concat
 
         return out_dict
+
+
+def extrair_patches_treino(tensor_concat, tamanho=128, passo=64):
+    """Recorta a janela (C, H, W) em patches (P, C, 128, 128) com passo 64 (49 patches numa janela 512x512).
+
+    Mesma grade do Růžička et al. (2023). Compartilhada pelo STARCOPDataset (GeoTIFF) e pelo
+    STARCOPCacheDataset (cache em disco), para os dois entregarem exatamente os mesmos patches.
+    """
+    _, h, w = tensor_concat.shape
+    patches = []
+    for y in range(0, h - tamanho + 1, passo):
+        for x in range(0, w - tamanho + 1, passo):
+            patches.append(tensor_concat[:, y:y+tamanho, x:x+tamanho])
+    return torch.stack(patches)
+
+
+def recortar_patches_lote(lote, tamanho=128, passo=64):
+    """(B, C, H, W) -> (B*P, C, 128, 128): extrair_patches_treino aplicado a cada amostra, na mesma ordem.
+
+    Usada no treino para recortar os patches já na GPU: o DataLoader entrega a janela 512x512 inteira
+    (3x menos dados entre os workers e a GPU do que os 49 patches sobrepostos).
+    """
+    _, c, _, _ = lote.shape
+    patches = lote.unfold(2, tamanho, passo).unfold(3, tamanho, passo)  # (B, C, ny, nx, 128, 128)
+    return patches.permute(0, 2, 3, 1, 4, 5).reshape(-1, c, tamanho, tamanho)
 
 
 BAND_NORMALIZATION = {
