@@ -1,7 +1,9 @@
 import os
 import csv
 import time
+import random
 from datetime import datetime
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.optim as optim
@@ -38,10 +40,24 @@ def calcular_f1_score(previsao_logits, gabarito, threshold=0.0):
 def limpar_saida():
     """Limpa a saída da célula do Jupyter (ou o terminal, se rodar fora do notebook)."""
     try:
+        from IPython import get_ipython
         from IPython.display import clear_output
-        clear_output(wait=True)
+        if get_ipython() is not None:
+            clear_output(wait=True)
+            return
     except ImportError:
-        os.system("cls" if os.name == "nt" else "clear")
+        pass
+    # Fora do Jupyter (ex.: rodando como script) o clear_output não limpa a tela.
+    os.system("cls" if os.name == "nt" else "clear")
+
+def fixar_sementes(semente):
+    """Fixa as sementes de todos os geradores aleatórios usados no treino (inicialização dos pesos,
+    embaralhamento, augmentations). Não torna o treino 100% determinístico na GPU (algumas operações
+    do cuDNN não são), mas elimina a maior fonte de variação entre execuções."""
+    random.seed(semente)
+    np.random.seed(semente)
+    torch.manual_seed(semente)
+    torch.cuda.manual_seed_all(semente)
 
 def mostrar_painel(cabecalho, linhas_status):
     """Limpa a saída e reimprime o cabeçalho do treino atual + as linhas de status."""
@@ -58,7 +74,22 @@ def mostrar_painel(cabecalho, linhas_status):
 CAMINHO_HISTORICO_TREINO = "Resultados_treinamento/historico_treinamento.csv"
 COLUNAS_HISTORICO_TREINO = ["Treino #", "Nome do Modelo", "Modelo", "Bandas", "Canais", "Loss", "Época",
                             "Loss Treino", "Loss Validação", "F1 Validação", "Melhor F1", "Época Melhor F1",
-                            "Novo Melhor", "Épocas sem Melhora", "Tempo Época (s)", "GPU", "Data/Hora", "Checkpoint"]
+                            "Novo Melhor", "Épocas sem Melhora", "Tempo Época (s)", "GPU", "Semente",
+                            "Leitura dos Dados", "Data/Hora", "Checkpoint"]
+
+def atualizar_colunas_historico():
+    """Se o histórico foi criado com colunas antigas, reescreve-o com as colunas atuais (vazias nas linhas antigas)."""
+    if not os.path.exists(CAMINHO_HISTORICO_TREINO):
+        return
+    with open(CAMINHO_HISTORICO_TREINO, newline="", encoding="utf-8") as f:
+        leitor = csv.DictReader(f)
+        if leitor.fieldnames == COLUNAS_HISTORICO_TREINO:
+            return
+        linhas = list(leitor)
+    with open(CAMINHO_HISTORICO_TREINO, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=COLUNAS_HISTORICO_TREINO, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(linhas)
 
 def proximo_numero_treino(nome_modelo):
     """Número da execução deste modelo (1 na primeira vez; incrementa se o modelo for treinado de novo)."""
@@ -79,7 +110,11 @@ def salvar_epoca_csv(registro):
         writer.writerow(registro)
 
 def treinar_modelo(modelo_escolhido, nome_modelo_salvar, starting_point, produtos_entrada, selected_loss,
-                   cabecalho="", nome_base=None, nome_bandas=None, usar_cache=True):
+                   cabecalho="", nome_base=None, nome_bandas=None, usar_cache=True, semente=42):
+    # Mesma semente para todos os modelos: mesma ordem de embaralhamento e mesmas augmentations entre
+    # treinos, e cada treino pode ser repetido. Para média ± desvio, treinar de novo com outras sementes.
+    fixar_sementes(semente)
+    atualizar_colunas_historico()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     nome_base = nome_base or modelo_escolhido.__name__
     nome_bandas = nome_bandas or f"{len(produtos_entrada)} canais"
@@ -116,11 +151,13 @@ def treinar_modelo(modelo_escolhido, nome_modelo_salvar, starting_point, produto
     if usar_cache and cache_valido(pasta_cache, df_train, produtos_cache):
         ClasseDataset = lambda df, modo: STARCOPCacheDataset(df, produtos_entrada, ["labelbinary"], weight_loss="weight_mag1c",
                                                              modo_treino=modo, pasta_cache=pasta_cache)
+        leitura_dados = "cache"
         info_split += f"\nLeitura dos dados: cache em disco ({pasta_cache.replace(os.sep, '/')})"
     else:
         ClasseDataset = lambda df, modo: STARCOPDataset(df, produtos_entrada, ["labelbinary"], weight_loss="weight_mag1c",
                                                         modo_treino=modo)
-        motivo_sem_cache = "desativado" if not usar_cache else "cache ausente/incompleto, rode preparar_cache.py"
+        motivo_sem_cache = "desativado" if not usar_cache else "cache ausente/incompleto: rode a célula do cache no main.ipynb"
+        leitura_dados = "GeoTIFF"
         info_split += f"\nLeitura dos dados: GeoTIFF ({motivo_sem_cache})"
 
     # Treino também recebe a janela inteira: os 49 patches de 128x128 são recortados na GPU (ver loop).
@@ -129,17 +166,19 @@ def treinar_modelo(modelo_escolhido, nome_modelo_salvar, starting_point, produto
     
     normalizador = DataNormalizer(produtos_entrada).to(device)
     
-    # persistent_workers: os workers continuam vivos entre as épocas. No Windows (spawn) cada pool de
-    # 4 workers leva de 30 s a 1 min para subir; sem isso, esse custo se repetia em toda época, nos dois
-    # loaders. prefetch_factor: lotes preparados à frente da GPU.
+    # persistent_workers: os workers do treino continuam vivos entre as épocas. No Windows (spawn) cada
+    # pool de 4 workers leva de 30 s a 1 min para subir; sem isso, esse custo se repetia em toda época.
+    # A validação não é persistente: manter os dois pools vivos deixa 8 processos (cada um com o torch
+    # carregado) ocupando RAM o treino inteiro. prefetch_factor: lotes preparados à frente da GPU.
     dataloader_treino = DataLoader(
         dataset_treino, batch_size=4, shuffle=True, num_workers=4, pin_memory=True,
-        persistent_workers=True, prefetch_factor=4
+        persistent_workers=True, prefetch_factor=4,
+        generator=torch.Generator().manual_seed(semente)  # ordem de embaralhamento reprodutível
     )
-    
+
     dataloader_val = DataLoader(
         dataset_val, batch_size=4, shuffle=False, num_workers=4, pin_memory=True,
-        persistent_workers=True, prefetch_factor=2
+        persistent_workers=False, prefetch_factor=2
     )
 
     modelo = modelo_escolhido(in_channels=len(produtos_entrada), out_channels=1).to(device)
@@ -313,6 +352,8 @@ def treinar_modelo(modelo_escolhido, nome_modelo_salvar, starting_point, produto
             "Épocas sem Melhora": paciencia_atual,
             "Tempo Época (s)": round(time.time() - inicio_epoca, 1),
             "GPU": nome_gpu,
+            "Semente": semente,
+            "Leitura dos Dados": leitura_dados,
             "Data/Hora": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "Checkpoint": caminho_checkpoint.replace(os.sep, "/"),
         })

@@ -208,7 +208,7 @@ class STARCOPCacheDataset(Dataset):
         produtos = list(input_products) + list(output_products) + ([weight_loss] if weight_loss else [])
         ausentes = [p for p in produtos if p not in manifesto["produtos"]]
         if ausentes:
-            raise ValueError(f"Cache {pasta_cache} sem os produtos {ausentes}: rode preparar_cache.py.")
+            raise ValueError(f"Cache {pasta_cache} sem os produtos {ausentes}: rode a célula do cache no main.ipynb.")
         self._arquivos = {p: os.path.join(pasta_cache, manifesto["produtos"][p]["arquivo"]) for p in produtos}
 
         posicao = {id_: i for i, id_ in enumerate(manifesto["ids"])}
